@@ -1,7 +1,7 @@
 {
   "env": {
     "ANTHROPIC_AUTH_TOKEN": "YOUR_TOKEN_HERE",
-    "ANTHROPIC_BASE_URL": "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+    "ANTHROPIC_BASE_URL": "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
     "ANTHROPIC_SMALL_FAST_MODEL": "qwen3.7-plus",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3.7-plus",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3.7-plus",
