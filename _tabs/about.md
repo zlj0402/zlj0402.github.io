@@ -4,5 +4,27 @@ icon: fas fa-info-circle
 order: 4
 ---
 
-> Add Markdown syntax content to file `_tabs/about.md`{: .filepath } and it will show up on this page.
-{: .prompt-tip }
+我是 Mar.，目前从事电表通信协议的开发，日常和报文、协议、联调打交道。
+
+## 正在做的事
+
+- **工作**：电表协议的开发与调试
+- **长期目标**：系统学习 Linux 内核。目前还在打基础的阶段，从编译、调试和学习路线入手
+- **下一步**：基础扎实一些后，希望深入内核的网络子系统，让学习和工作结合得更紧
+
+## 这个博客写什么
+
+这里是我的技术笔记：记录学过的东西和踩过的坑，方便自己回头复习，也希望对遇到同样问题的读者有点用。
+
+- **Linux 内核**：编译、调试、学习路线
+- **C++**：Effective C++、侯捷系列等学习笔记
+- **通信协议**：如 M-Bus 的链路层与报文结构
+- **工具**：SSH、VMware 等日常排障记录
+
+如果发现文中有错误，或想交流，欢迎联系我。
+
+## 联系我
+
+- GitHub: [zlj0402](https://github.com/zlj0402)
+- Email: mar858643@gmail.com
+- RSS: [订阅]({{ '/feed.xml' | relative_url }})
