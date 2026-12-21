@@ -122,11 +122,11 @@ done
 <summary>📖 为什么说 "在 initramfs 中"，而不是说 "在新启动的最小系统中"</summary>
 因为这套最小系统最终就是以 initramfs 作为根文件系统在运行，没有切换根：
 
-  + 普通发行版的 initramfs 只是临时环境：先解包、加载驱动、挂上磁盘上的 ext4，再 switch_root / pivot_root 切到真实根，之后 initramfs 就被卸载了。
-  + 你的 QEMU 系统没有磁盘根，启动参数也没有 root=，/init 也不做 switch_root。rootfs 解包出来的那棵内存目录树就是最终的 /。
-  + 所以“在 initramfs 中运行”和“在新启动的最小系统中运行”指的是同一个环境：initramfs 就是它的根文件系统（整个运行环境）。
+  + 普通发行版的 `initramfs` 只是临时环境：先解包、加载驱动、挂上磁盘上的 `ext4`，再 `switch_root / pivot_root` 切到真实根，之后 `initramfs` 就被卸载了。
+  + 你的 QEMU 系统没有磁盘根，启动参数也没有 `root=`，`/init` 也不做 `switch_root`。`rootfs` 解包出来的那棵内存目录树就是最终的 `/`。
+  + 所以“在 `initramfs` 中运行”和“在新启动的最小系统中运行”指的是同一个环境：`initramfs` 就是它的根文件系统（整个运行环境）。
 
-如果想避免歧义，可以写成：“当启动后的最小系统（其根文件系统就是 initramfs）里运行 $a 命令时……”。
+如果想避免歧义，可以写成：“当启动后的最小系统（其根文件系统就是 `initramfs`）里运行 `$a` 命令时……”。
 </details>
 
 <details markdown="1">
@@ -224,12 +224,139 @@ echo "shell exited, powering off"
 EOF
 ```
 
+##### 3.3.1 基础环境
+```bash
+#!/bin/sh
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export HOME=/root
+```
++ `PATH`：指定命令搜索路径，init 脚本里用到的命令（如 `mount`、`mkdir`、`echo` 等）都是 busybox 提供的，位于 `/bin`，所以 PATH 至少要包含 `/bin`
++ `HOME`：指定当前用户的家目录，busybox 的 `sh` 会在启动时尝试切换到 `$HOME`，如果不存在就报错，所以这里指定 `/root`，后续可以在 initramfs 里创建这个目录。
++ `#!/bin/sh`：指定解释器为 `/bin/sh`，在 busybox 下就是 busybox 自带的 ash。
+
+##### 3.3.2 挂载伪文件系统
+```bash
+# 伪文件系统（initramfs 下内核不会自动挂，必须自己挂）
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev
+#...
+# 给交互 shell 控制终端 
+```
+
+###### 3.3.2.1 mount 命令做了什么
+**基本语法**：
+```sh
+mount -t <文件系统类型> <源设备/名字> <挂载点目录>
+           ▲                 ▲             ▲
+     proc/sysfs...    对伪文件系统    rootfs 里已存在的目录
+```
+BusyBox 的 `mount` 做的核心事情只有一件：解析参数后调用内核的 `mount(2)` 系统调用，类似：
+
+```c
+mount("proc", "/proc", "proc", 0, NULL);
+mount("sysfs", "/sys", "sysfs", 0, NULL);
+mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+```
+
+内核侧的处理大致是：
+
+1. 根据 `文件系统类型` 找到注册的 `file_system_type`（如 `proc_fs_type`、`sysfs_fs_type`、`devtmpfs_fs_type`）；
+2. 调用它的 `get_tree()` 创建一个**文件系统实例**：分配 `super_block`，生成该文件系统的根 inode/dentry；
+3. 查找挂载点目录（必须有，否则 `ENOENT`），要求它是个目录，否则 `ENOTDIR`；
+4. 创建一个 `vfsmount`，把实例的根接到挂载点上；
+5. 之后<span style="text-decoration: underline; text-decoration-color: red;">路径解析走到这个目录时，VFS 会转入新文件系统的树；rootfs 里原目录的内容被遮住</span>。
+   <details markdown="1">
+   <summary>📖 "路径解析... 原目录内容被遮住"怎么理解</summary>
+   意思是：**挂载不是复制文件进去，而是加了一个“换乘点”**。rootfs 里的 `/proc` 目录本身没变，只是路径解析走到它时会切换到 procfs 那棵树。
+
+   <u>**路径解析过程**</u>
+
+   假设现在执行 `cat /proc/cpuinfo`，VFS 会按路径逐段查找：
+
+   1. 从根 `/` 开始——这是 rootfs 的根目录；
+   2. 找 `proc` 这一段——在 rootfs 目录树里找到 `/proc` 这个目录；
+   3. 发现这个目录上**挂了东西**（有个 `vfsmount` 指向 procfs 实例的根），于是 VFS 把当前位置从“rootfs 的 /proc 目录”切换到“procfs 的根目录”；
+   4. 继续找 `cpuinfo`——这次是在 procfs 的目录树里找，procfs 的文件系统实现把它动态生成出来返回。
+   ```
+   rootfs 目录树                         procfs 实例
+   /                                      /
+   ├── bin/                               ├── 　cpuinfo      ← 实际取这里的数据
+   ├── proc/  ←── 挂载点 ───vfsmount──→   ├── meminfo
+   ├── sys/                               ├── self/
+   └── dev/                               └── ...
+   ```
+
+    <u>**“被遮住”是什么意思**</u>
+
+   - `/proc` 这个目录在 rootfs 里依然是空的（甚至假设挂了之前里面放了东西），但挂载之后：
+   - 通过路径 `/proc` 访问它时，VFS 第 3 步已经切换走了，看到的是 procfs 的根目录内容，**看不到 rootfs 原来的那个空目录**；
+   - 原目录并没有被删除，只是“被盖住了”；执行 `umount /proc` 撤掉挂载后，又能看到 rootfs 里原来那个空目录及其内容；
+   - 如果在同一个 `/proc` 上再 `mount` 一次别的文件系统，会把 procfs 也盖住（叫 overmount / 叠加挂载），同理 `umount` 一层层揭开。
+
+   <u>**类比**</u>
+
+   就像把另一本书（procfs）垫在翻开的书页（rootfs 的 `/proc` 目录）上面：你翻到那一页读到的都是上面的书，底下那页还在，只是看不见。VFS 的挂载机制就是在目录树上登记这种“这里换一本书”的关系，路径解析经过时自动切换。
+   </details>
+
+
+三个参数里，`<源设备>` 对 proc/sysfs/devtmpfs 这类伪文件系统**没有实际设备含义**，只是一个标签（写 `proc` 是习惯写法，写 `none` 通常也行，内核不会去打开这个“设备”）。`-t` 指定类型才是关键。
+
+具体到三行：
+
+| 命令 | 文件系统类型 | 挂载点 | 挂载后看到什么 |
+|---|---|---|---|
+| `mount -t proc proc /proc` | procfs | `/proc` | 进程、内核参数等虚拟文件，如 `/proc/cpuinfo`、`/proc/<pid>/status`，读时内核实时生成 |
+| `mount -t sysfs sysfs /sys` | sysfs | `/sys` | 设备模型树，如 `/sys/class/...`、`/sys/kernel/...` |
+| `mount -t devtmpfs devtmpfs /dev` | devtmpfs | `/dev` | 设备节点 `/dev/console`、`/dev/null`、`/dev/ttyS0` 等，内核注册设备时自动增删 |
+
+###### 3.3.2.2 /proc /sys /dev 是三个“虚拟目录节点”吗？
+
+更准确的描述是：
+
+- 它们首先是 **rootfs 里预先创建好的三个普通空目录**（来自于 initramfs 镜像里 `mkdir -p "$ROOT"/{bin,proc,sys,dev}`），存在于内存文件系统 rootfs 的目录树里，是普通的目录 inode/dentry。
+- 挂载前它们里面是空的，本身不“虚拟”；
+- 挂载后它们成为**挂载点**：路径 `/proc` 指向的不再是 rootfs 里那个目录的内容，而是 procfs 实例的根目录。所谓“虚拟”“动态”指的是挂在它们上面的文件系统内容由内核生成/维护，不是挂载点目录本身。
+
+可以这样理解：
+
+```
+rootfs 目录树             挂载后通过 VFS 看到的效果
+──────────────           ──────────────────────────
+/                        /
+├── bin/                 ├── bin/
+├── init                 ├── init
+├── proc/  (空目录)  ──→  /proc  →  procfs 实例根（内容实时生成）
+├── sys/   (空目录)  ──→  /sys   →  sysfs 实例根
+└── dev/   (空目录)  ──→  /dev   →  devtmpfs 实例根（设备节点）
+```
+
+一句话总结：**`mount` 命令通过 `mount(2)` 让内核为 proc/sysfs/devtmpfs 各创建一个文件系统实例，并把它接到 rootfs 目录树里预先存在的 `/proc`、`/sys`、`/dev` 三个目录上；这三个路径是挂载点，挂上去之后访问它们就进入对应的内核伪文件系统。**
+
+##### 3.3.3 交互 shell 与控制终端
+```
+# 给交互 shell 控制终端 + job control（PID 1 不是 session leader，先 setsid）
+/bin/busybox setsid /bin/busybox cttyhack /bin/sh
+
+# 交互 shell 退出后正常关机，避免内核 panic
+echo "shell exited, powering off"
+/bin/busybox poweroff -f
+```
+
+- `setsid ... cttyhack /bin/sh`：`setsid` 新建会话让子进程成为 session leader；`cttyhack` 打开串口控制台并将其设为控制终端，再 exec `/bin/sh`。效果是 shell 拥有控制终端，Ctrl+C、Ctrl+Z、前后台等 job control 正常工作。
+- `echo` + `poweroff -f`：交互 shell 退出后由 PID 1 主动关机。若 PID 1 直接退出，内核会 panic（`Attempted to kill init!`），所以这里用 `poweroff -f` 正常结束。
+
 ### 3.4 打包 initramfs
 
 ```bash
 (cd "$ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) > "$IMG"
 ls -lh "$IMG"
 ```
+
+- `(cd "$ROOT" && ...)`：在子 shell 内进入根目录，归档路径为 `./init` 等相对路径，且不影响当前目录。
+- `find . -print0`：递归列出全部目录/文件/软链接，NUL 分隔文件名。
+- `cpio --null -o --format=newc`：读 NUL 分隔的列表，打成内核支持的 newc 格式 cpio 归档（保留权限、属主、软链接等）；`2>/dev/null` 丢弃统计信息。
+- `gzip -9` + `> "$IMG"`：最大压缩后写入 `~/vm/initramfs.cpio.gz`，内核解包时自动识别 gzip 并解压。
 
 ## 4. 启动 QEMU
 + 一般启动，不调试：
