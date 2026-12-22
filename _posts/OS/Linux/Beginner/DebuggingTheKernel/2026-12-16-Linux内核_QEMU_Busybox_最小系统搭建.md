@@ -11,11 +11,12 @@ permalink: /posts/OS/Linux/Beginner/DebuggingTheKernel/最小系统搭建
 
 ---
 
-路径约定（全部用绝对路径）：
+路径约定（命令里的 `~` 均指 `/home/zlj`）：
 
 | 内容 | 路径 |
 | --- | --- |
 | 内核源码 | `/home/zlj/Codes/lk/linux-5.15.99` |
+| 内核构建输出目录 | `/home/zlj/build/linux-5.15.99` |
 | initramfs 工作目录 | `/home/zlj/vm/initramfs` |
 
 ---
@@ -39,7 +40,7 @@ which busybox cpio qemu-system-x86_64 gdb
 
 ## 2. 获取并编译内核
 
-> 内核代码获取，参考 [编译 & 更换 Linux 内核 -- 第 1 部分](/posts/OS/Linux/Beginner/CompilingTheKernel#1-获取内核源码);
+> 内核代码获取，参考 [编译 & 更换 Linux 内核 -- 第 1 部分](/posts/OS/Linux/Beginner/CompilingTheKernel#1-获取内核源码)；
 {: .prompt-info}
 > 建议出树构建，参考 [编译 & 更换 Linux 内核 -- 5.4 节](/posts/OS/Linux/Beginner/CompilingTheKernel#54-低配云服务器出树构建与调试ebpf-版编译)；
 {: .prompt-info}
@@ -76,9 +77,9 @@ nice -n 10 make O=~/build/linux-5.15.99 -j1 modules   # 需要模块实验时
 
 产物：
 
-- `/home/zlj/Codes/linux-5.15.99/arch/x86/boot/bzImage`：QEMU 启动用。
+- `/home/zlj/build/linux-5.15.99/arch/x86/boot/bzImage`：QEMU 启动用。
   - `bzImage`（big zImage）是 x86 的压缩内核镜像，主体 gzip 压缩、启动时自解压，`qemu-system-x86_64 -kernel` 可直接加载它，无需 GRUB
-- `/home/zlj/Codes/linux-5.15.99/vmlinux`：GDB 用。
+- `/home/zlj/build/linux-5.15.99/vmlinux`：GDB 用。
   - `vmlinux` 是未压缩的 ELF 格式内核镜像，包含符号表和调试信息，GDB 可直接加载它，无需 `System.map`
 
 ## 3. 制作 initramfs
@@ -92,11 +93,12 @@ IMG=$VM/initramfs.cpio.gz
 
 mkdir -p "$VM"
 rm -rf "$ROOT"
-mkdir -p "$ROOT"/{bin,proc,sys,dev}
+mkdir -p "$ROOT"/{bin,proc,sys,dev,root}
 ```
 + `bin/`：存放 3.2 节 拷进来的 busybox 及各命令软链接，init 里的 PATH 会指向它。
-+ `proc/`、`sys/`、`dev/`：作为[挂载](#51-挂载概念)点。[内核启动 initramfs 时](#52-内核启动-initramfs)不会自动挂载 proc/sysfs/devtmpfs，需要 init 脚本自己 mount，而 mount 的目标目录必须预先存在，否则挂载失败
-+ 后续 init 脚本中 `mkdir -p /dev/pts` 是在 /dev 挂上 devtmpfs 之后才建的（devtmpfs 会覆盖原 /dev 内容），所以不在这里创建。
++ `root/`：作为 `HOME=/root` 的家目录，交互 shell 里 `~` 展开、`cd ~` 会用到。
++ `proc/`、`sys/`、`dev/`：作为[挂载](#51-挂载概念)点。[内核启动 initramfs 时](#52-内核启动-initramfs)不会自动挂载 proc/sysfs/devtmpfs，需要 init 脚本自己 mount，而 mount 的目标目录必须预先存在，否则挂载失败。
++ 后续 init 脚本中 `mkdir -p /dev/pts` 是在 /dev 挂上 devtmpfs 之后才建的（挂上后 /dev 看到的是 devtmpfs 的内容，原目录被遮住），所以不在这里创建。
 
 ### 3.2 拷贝 busybox 并创建软链接
 
@@ -116,7 +118,7 @@ done
 
 + 所以 `ln -sf busybox "$ROOT/bin/$a"` 的意思是：在 `$ROOT/bin/` 下创建一个名为 `$a` 的符号链接，指向 `busybox` 可执行文件。
 + 循环的效果是：在 `$ROOT/bin/` 下创建一堆软链接，名字就是 busybox 支持的命令名（如 `ls`、`cat`、`echo` 等），都指向同一个 `busybox` 二进制。
-+ 这样，当你<span style="text-decoration: underline; text-decoration-color: red;">在 initramfs 中</span>运行 `$a` 命令时，实际上会调用 `busybox`，并根据 `$a` 的名称执行相应的功能.
++ 这样，当你<span style="text-decoration: underline; text-decoration-color: red;">在 initramfs 中</span>运行 `$a` 命令时，实际上会调用 `busybox`，并根据 `$a` 的名称执行相应的功能。
 
 <details markdown="1">
 <summary>📖 为什么说 "在 initramfs 中"，而不是说 "在新启动的最小系统中"</summary>
@@ -126,12 +128,12 @@ done
   + 你的 QEMU 系统没有磁盘根，启动参数也没有 `root=`，`/init` 也不做 `switch_root`。`rootfs` 解包出来的那棵内存目录树就是最终的 `/`。
   + 所以“在 `initramfs` 中运行”和“在新启动的最小系统中运行”指的是同一个环境：`initramfs` 就是它的根文件系统（整个运行环境）。
 
-如果想避免歧义，可以写成：“当启动后的最小系统（其根文件系统就是 `initramfs`）里运行 `$a` 命令时……”。
+因此，下文说“在 `initramfs` 中运行”，指的就是在启动后的最小系统（根文件系统就是 `initramfs`）里运行。
 </details>
 
 <details markdown="1">
-<summary>📖 `/bin` 目录下明明都是执行 `/usr/bin/busybox` 的引用文件，为什么能执行名称对应的功能</summary>
-因为 BusyBox 是**多调用二进制（multi-call binary）**：一个 ELF 可执行文件里编译进了几十上百个小程序（applet），靠 `argv[0]`（**调用时的程序名**） 决定运行哪个。
+<summary>📖 `/bin` 目录下明明都是指向 `busybox` 的软链接，为什么能执行名称对应的功能</summary>
+因为 BusyBox 是**多调用二进制（multi-call binary）**：一个 ELF 可执行文件里编译进了几十上百个小程序（applet），靠 `argv[0]`（**调用时的程序名**）决定运行哪个。
 
 流程大致是：
 
@@ -143,7 +145,7 @@ done
 ```
 /bin/ls  -> busybox    (argv[0] = "ls")   → busybox 查表 → 运行 ls 的实现
 /bin/cat -> busybox    (argv[0] = "cat")  → busybox 查表 → 运行 cat 的实现
-busybox ls              (argv[0] = "busybox", argv[1] = "ls") → 
+busybox ls              (argv[0] = "busybox", argv[1] = "ls") → busybox 查表 → 运行 ls 的实现
 ```
 所以：
 
@@ -209,7 +211,7 @@ mount -t tracefs none /sys/kernel/tracing 2>/dev/null
 # eBPF 实验用（内核已开 BPF_SYSCALL，/sys/fs/bpf 也是内核建好的挂载点）
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null
 
-# 可写临时目录（根是 ramfs，也可以不挂 tmpfs）
+# 可写临时目录（rootfs 本身就是内存文件系统，本配置下为 tmpfs）
 mkdir -p /tmp
 
 echo "initramfs ready: $(uname -r)"
@@ -224,117 +226,52 @@ echo "shell exited, powering off"
 EOF
 ```
 
-##### 3.3.1 基础环境
+#### 3.3.1 基础环境
 ```bash
 #!/bin/sh
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin
 export HOME=/root
 ```
 + `PATH`：指定命令搜索路径，init 脚本里用到的命令（如 `mount`、`mkdir`、`echo` 等）都是 busybox 提供的，位于 `/bin`，所以 PATH 至少要包含 `/bin`
-+ `HOME`：指定当前用户的家目录，busybox 的 `sh` 会在启动时尝试切换到 `$HOME`，如果不存在就报错，所以这里指定 `/root`，后续可以在 initramfs 里创建这个目录。
++ `HOME`：指定当前用户的家目录，交互 shell 里 `~` 展开、`cd ~` 等会用到。3.1 节已经在 initramfs 里创建了 `root/` 目录，这里设为 `/root`（目录不存在的话 `cd ~` 会失败）。
 + `#!/bin/sh`：指定解释器为 `/bin/sh`，在 busybox 下就是 busybox 自带的 ash。
 
-##### 3.3.2 挂载伪文件系统
+#### 3.3.2 挂载伪文件系统
 ```bash
 # 伪文件系统（initramfs 下内核不会自动挂，必须自己挂）
 mount -t proc     proc     /proc
 mount -t sysfs    sysfs    /sys
 mount -t devtmpfs devtmpfs /dev
-#...
-# 给交互 shell 控制终端 
+
+# pty（串口 shell 不强制需要，但一些工具/伪终端会用到）
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null
+
+# 调试接口；/sys/kernel/debug 和 /sys/kernel/tracing 这两个挂载点
+# 是内核通过 sysfs_create_mount_point 建好的，不需要 mkdir
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+mount -t tracefs none /sys/kernel/tracing 2>/dev/null
+
+# eBPF 实验用（内核已开 BPF_SYSCALL，/sys/fs/bpf 也是内核建好的挂载点）
+mount -t bpf bpf /sys/fs/bpf 2>/dev/null
 ```
 
-###### 3.3.2.1 mount 命令做了什么
-**基本语法**：
-```sh
-mount -t <文件系统类型> <源设备/名字> <挂载点目录>
-           ▲                 ▲             ▲
-     proc/sysfs...    对伪文件系统    rootfs 里已存在的目录
-```
-BusyBox 的 `mount` 做的核心事情只有一件：解析参数后调用内核的 `mount(2)` 系统调用，类似：
+##### 3.3.2.1 mount 命令做了什么
 
-```c
-mount("proc", "/proc", "proc", 0, NULL);
-mount("sysfs", "/sys", "sysfs", 0, NULL);
-mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-```
+`mount` 命令的参数含义及内核处理流程见 [5.1 挂载概念](#51-挂载概念)。
 
-内核侧的处理大致是：
-
-1. 根据 `文件系统类型` 找到注册的 `file_system_type`（如 `proc_fs_type`、`sysfs_fs_type`、`devtmpfs_fs_type`）；
-2. 调用它的 `get_tree()` 创建一个**文件系统实例**：分配 `super_block`，生成该文件系统的根 inode/dentry；
-3. 查找挂载点目录（必须有，否则 `ENOENT`），要求它是个目录，否则 `ENOTDIR`；
-4. 创建一个 `vfsmount`，把实例的根接到挂载点上；
-5. 之后<span style="text-decoration: underline; text-decoration-color: red;">路径解析走到这个目录时，VFS 会转入新文件系统的树；rootfs 里原目录的内容被遮住</span>。
-   <details markdown="1">
-   <summary>📖 "路径解析... 原目录内容被遮住"怎么理解</summary>
-   意思是：**挂载不是复制文件进去，而是加了一个“换乘点”**。rootfs 里的 `/proc` 目录本身没变，只是路径解析走到它时会切换到 procfs 那棵树。
-
-   <u>**路径解析过程**</u>
-
-   假设现在执行 `cat /proc/cpuinfo`，VFS 会按路径逐段查找：
-
-   1. 从根 `/` 开始——这是 rootfs 的根目录；
-   2. 找 `proc` 这一段——在 rootfs 目录树里找到 `/proc` 这个目录；
-   3. 发现这个目录上**挂了东西**（有个 `vfsmount` 指向 procfs 实例的根），于是 VFS 把当前位置从“rootfs 的 /proc 目录”切换到“procfs 的根目录”；
-   4. 继续找 `cpuinfo`——这次是在 procfs 的目录树里找，procfs 的文件系统实现把它动态生成出来返回。
-   ```
-   rootfs 目录树                         procfs 实例
-   /                                      /
-   ├── bin/                               ├── 　cpuinfo      ← 实际取这里的数据
-   ├── proc/  ←── 挂载点 ───vfsmount──→   ├── meminfo
-   ├── sys/                               ├── self/
-   └── dev/                               └── ...
-   ```
-
-    <u>**“被遮住”是什么意思**</u>
-
-   - `/proc` 这个目录在 rootfs 里依然是空的（甚至假设挂了之前里面放了东西），但挂载之后：
-   - 通过路径 `/proc` 访问它时，VFS 第 3 步已经切换走了，看到的是 procfs 的根目录内容，**看不到 rootfs 原来的那个空目录**；
-   - 原目录并没有被删除，只是“被盖住了”；执行 `umount /proc` 撤掉挂载后，又能看到 rootfs 里原来那个空目录及其内容；
-   - 如果在同一个 `/proc` 上再 `mount` 一次别的文件系统，会把 procfs 也盖住（叫 overmount / 叠加挂载），同理 `umount` 一层层揭开。
-
-   <u>**类比**</u>
-
-   就像把另一本书（procfs）垫在翻开的书页（rootfs 的 `/proc` 目录）上面：你翻到那一页读到的都是上面的书，底下那页还在，只是看不见。VFS 的挂载机制就是在目录树上登记这种“这里换一本书”的关系，路径解析经过时自动切换。
-   </details>
-
-
-三个参数里，`<源设备>` 对 proc/sysfs/devtmpfs 这类伪文件系统**没有实际设备含义**，只是一个标签（写 `proc` 是习惯写法，写 `none` 通常也行，内核不会去打开这个“设备”）。`-t` 指定类型才是关键。
-
-具体到三行：
-
-| 命令 | 文件系统类型 | 挂载点 | 挂载后看到什么 |
-|---|---|---|---|
-| `mount -t proc proc /proc` | procfs | `/proc` | 进程、内核参数等虚拟文件，如 `/proc/cpuinfo`、`/proc/<pid>/status`，读时内核实时生成 |
-| `mount -t sysfs sysfs /sys` | sysfs | `/sys` | 设备模型树，如 `/sys/class/...`、`/sys/kernel/...` |
-| `mount -t devtmpfs devtmpfs /dev` | devtmpfs | `/dev` | 设备节点 `/dev/console`、`/dev/null`、`/dev/ttyS0` 等，内核注册设备时自动增删 |
-
-###### 3.3.2.2 /proc /sys /dev 是三个“虚拟目录节点”吗？
+##### 3.3.2.2 /proc /sys /dev 是三个“虚拟目录节点”吗？
 
 更准确的描述是：
 
-- 它们首先是 **rootfs 里预先创建好的三个普通空目录**（来自于 initramfs 镜像里 `mkdir -p "$ROOT"/{bin,proc,sys,dev}`），存在于内存文件系统 rootfs 的目录树里，是普通的目录 inode/dentry。
+- 它们首先是 **rootfs 里预先创建好的三个普通空目录**（来自于 initramfs 镜像里 `mkdir -p "$ROOT"/{bin,proc,sys,dev,root}`），存在于内存文件系统 rootfs 的目录树里，是普通的目录 inode/dentry。
 - 挂载前它们里面是空的，本身不“虚拟”；
 - 挂载后它们成为**挂载点**：路径 `/proc` 指向的不再是 rootfs 里那个目录的内容，而是 procfs 实例的根目录。所谓“虚拟”“动态”指的是挂在它们上面的文件系统内容由内核生成/维护，不是挂载点目录本身。
 
-可以这样理解：
+路径解析如何切换到新文件系统、原目录为什么被“遮住”，见 [5.1 挂载概念](#51-挂载概念)。
 
-```
-rootfs 目录树             挂载后通过 VFS 看到的效果
-──────────────           ──────────────────────────
-/                        /
-├── bin/                 ├── bin/
-├── init                 ├── init
-├── proc/  (空目录)  ──→  /proc  →  procfs 实例根（内容实时生成）
-├── sys/   (空目录)  ──→  /sys   →  sysfs 实例根
-└── dev/   (空目录)  ──→  /dev   →  devtmpfs 实例根（设备节点）
-```
-
-一句话总结：**`mount` 命令通过 `mount(2)` 让内核为 proc/sysfs/devtmpfs 各创建一个文件系统实例，并把它接到 rootfs 目录树里预先存在的 `/proc`、`/sys`、`/dev` 三个目录上；这三个路径是挂载点，挂上去之后访问它们就进入对应的内核伪文件系统。**
-
-##### 3.3.3 交互 shell 与控制终端
-```
+#### 3.3.3 交互 shell 与控制终端
+```bash
 # 给交互 shell 控制终端 + job control（PID 1 不是 session leader，先 setsid）
 /bin/busybox setsid /bin/busybox cttyhack /bin/sh
 
@@ -383,9 +320,85 @@ ls -lh "$IMG"
 ## 5. 理解搭建过程做了什么
 
 ### 5.1 挂载概念
+Linux 给用户只呈现**一棵统一的目录树**（这是 VFS，虚拟文件系统层做的抽象）。但每个具体文件系统（ext4 分区、tmpfs、proc、sysfs……）各自是一棵独立的树。**挂载（mount）就是把另一棵树的根，接到当前目录树的某个目录上**。
+
+`mount` 命令的基本语法：
+
+```sh
+mount -t <文件系统类型> <源设备/名字> <挂载点目录>
+           ▲                 ▲             ▲
+     proc/sysfs...    对伪文件系统    rootfs 里已存在的目录
+```
+
+`init` 脚本里的三行命令做的就是这件事：
+
+```sh
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev
+```
+
+BusyBox 的 `mount` 核心只有一步：解析参数后调用内核的 `mount(2)` 系统调用。以第一行为例，大致等价于：
+
+```c
+mount("proc", "/proc", "proc", 0, NULL);
+```
+
+`mount(2)` 的前三个参数依次是**源设备/名字**、**挂载点**、**文件系统类型**。其中 `<源设备/名字>` 对 proc/sysfs/devtmpfs 这类伪文件系统没有实际设备含义，只是一个标签（写 `proc` 是习惯写法，写 `none` 通常也行，内核不会去打开这个“设备”）；真正决定挂上哪个文件系统的是 `-t` 指定的文件系统类型。
+
+三行命令分别挂载的文件系统及效果：
+
+| 命令 | 文件系统类型 | 挂载点 | 挂载后看到什么 |
+|---|---|---|---|
+| `mount -t proc proc /proc` | procfs | `/proc` | 进程、内核参数等虚拟文件，如 `/proc/cpuinfo`、`/proc/<pid>/status`，读时内核实时生成 |
+| `mount -t sysfs sysfs /sys` | sysfs | `/sys` | 设备模型树，如 `/sys/class/...`、`/sys/kernel/...` |
+| `mount -t devtmpfs devtmpfs /dev` | devtmpfs | `/dev` | 设备节点 `/dev/console`、`/dev/null`、`/dev/ttyS0` 等，内核注册设备时自动增删 |
+
+内核在 `mount(2)` 里完成的处理大致是：
+
+1. 根据 `文件系统类型` 找到注册的 `file_system_type`（如 `proc_fs_type`、`sysfs_fs_type`、`devtmpfs_fs_type`）；
+2. 调用它的 `init_fs_context()` 建立 `fs_context`，再由 `vfs_get_tree()` 调用 `fs_context` 的 `get_tree()`（如 `proc_get_tree()`）创建**文件系统实例**：分配 `super_block`，生成该文件系统的根 inode/dentry；
+3. 查找挂载点目录（必须有，否则 `ENOENT`），要求它是个目录，否则 `ENOTDIR`；
+4. 创建一个 `vfsmount`，把实例的根接到挂载点上；
+5. 之后<span style="text-decoration: underline; text-decoration-color: red;">路径解析走到这个目录时，VFS 会转入新文件系统的树；rootfs 里原目录的内容被遮住</span>。
+   <details markdown="1">
+   <summary>📖 "路径解析... 原目录内容被遮住"怎么理解</summary>
+   意思是：**挂载不是复制文件进去，而是加了一个“换乘点”**。rootfs 里的 `/proc` 目录本身没变，只是路径解析走到它时会切换到 procfs 那棵树。
+
+   <u>**路径解析过程**</u>
+
+   假设现在执行 `cat /proc/cpuinfo`，VFS 会按路径逐段查找：
+
+   1. 从根 `/` 开始——这是 rootfs 的根目录；
+   2. 找 `proc` 这一段——在 rootfs 目录树里找到 `/proc` 这个目录；
+   3. 发现这个目录上**挂了东西**（有个 `vfsmount` 指向 procfs 实例的根），于是 VFS 把当前位置从“rootfs 的 /proc 目录”切换到“procfs 的根目录”；
+   4. 继续找 `cpuinfo`——这次是在 procfs 的目录树里找，procfs 的文件系统实现把它动态生成出来返回。
+   ```
+   rootfs 目录树                         procfs 实例
+   /                                      /
+   ├── bin/                               ├── cpuinfo       ← 实际取这里的数据
+   ├── proc/  ←── 挂载点 ───vfsmount──→   ├── meminfo
+   ├── sys/                               ├── self/
+   └── dev/                               └── ...
+   ```
+
+    <u>**“被遮住”是什么意思**</u>
+
+   - `/proc` 这个目录在 rootfs 里依然是空的（甚至假设挂了之前里面放了东西），但挂载之后：
+   - 通过路径 `/proc` 访问它时，VFS 第 3 步已经切换走了，看到的是 procfs 的根目录内容，**看不到 rootfs 原来的那个空目录**；
+   - 原目录并没有被删除，只是“被盖住了”；执行 `umount /proc` 撤掉挂载后，又能看到 rootfs 里原来那个空目录及其内容；
+   - 如果在同一个 `/proc` 上再 `mount` 一次别的文件系统，会把 procfs 也盖住（叫 overmount / 叠加挂载），同理 `umount` 一层层揭开。
+
+   <u>**类比**</u>
+
+   就像把另一本书（procfs）垫在翻开的书页（rootfs 的 `/proc` 目录）上面：你翻到那一页读到的都是上面的书，底下那页还在，只是看不见。VFS 的挂载机制就是在目录树上登记这种“这里换一本书”的关系，路径解析经过时自动切换。
+   </details>
+
+
+总结一下：`mount(2)` 为 proc/sysfs/devtmpfs 各创建一个文件系统实例（`super_block` + 根目录），再通过 `vfsmount` 把它挂到 rootfs 上对应的 `/proc`、`/sys`、`/dev` 目录；这三个目录里原有的内容不会被删除，只是被盖住看不见。
 
 ### 5.2 内核启动 initramfs
-标题的意思是，内核走 **initramfs 启动流程**：
+这一节说明内核的 **initramfs 启动流程**：
 1. 内核早期创建空 rootfs 作为 `/`；
   > rootfs 是基于内存（ramfs 或 tmpfs）的文件系统实例，不是磁盘分区，也不是 VFS（虚拟文件系统层）；
 2. `populate_rootfs()` → `unpack_to_rootfs()` 把 initramfs 镜像（内建或 QEMU `-initrd` 传入的）解压进 rootfs；
