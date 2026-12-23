@@ -1,5 +1,5 @@
 ---
-title: "Linux 内核 + QEMU + busybox 最小系统搭建"
+title: "Linux 内核 + QEMU + busybox 最小系统搭建 & GDB 联调"
 date: 2026-12-16 10:00:00 +0800
 categories: [LinuxKernel, KernelBeginner]
 tag: [LinuxKernel, KernelBeginner]
@@ -186,7 +186,10 @@ done
 顺便注意，清单里还会有 `[`、`[[` 这类特殊命令名，用软链接创建没问题，因为 `"$ROOT/bin/$a"` 有引号，不会被 shell 当成通配符或语法。
 </details>
 
-### 3.3 创建 init 脚本
+### 3.3 写 init 脚本
+
+总步骤：
+
 ```bash
 cat > "$ROOT/init" <<'EOF'
 #!/bin/sh
@@ -224,6 +227,15 @@ echo "tracing: /sys/kernel/tracing 或 /sys/kernel/debug/tracing"
 echo "shell exited, powering off"
 /bin/busybox poweroff -f
 EOF
+
+(cd "$ROOT" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) > "$IMG"
+ls -lh "$IMG"
+```
+
+重新修改 init 文件的话，记得重新打包：
+
+```bash
+(cd ~/vm/initramfs && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) > ~/vm/initramfs.cpio.gz
 ```
 
 #### 3.3.1 基础环境
@@ -295,7 +307,10 @@ ls -lh "$IMG"
 - `cpio --null -o --format=newc`：读 NUL 分隔的列表，打成内核支持的 newc 格式 cpio 归档（保留权限、属主、软链接等）；`2>/dev/null` 丢弃统计信息。
 - `gzip -9` + `> "$IMG"`：最大压缩后写入 `~/vm/initramfs.cpio.gz`，内核解包时自动识别 gzip 并解压。
 
-## 4. 启动 QEMU
+## 4. 启动 QEMU | GDB 联调
+
+### 4.1 启动 QEMU
+
 + 一般启动，不调试：
   ```bash
   qemu-system-x86_64 \
@@ -304,18 +319,69 @@ ls -lh "$IMG"
     -initrd ~/vm/initramfs.cpio.gz \
     -append "console=ttyS0 rdinit=/init nokaslr"
   ```
+  看到 / # 提示符就成功了。
+
+### 4.2 启动 QEMU + GDB 调试
+
+#### 4.2.1 GDB 联调前的配置检查
+
+```bash
+grep -E '^#? ?CONFIG_(DEBUG_INFO|DEBUG_INFO_REDUCED|GDB_SCRIPTS|RANDOMIZE_BASE)(=| is not set)' \
+  ~/build/linux-5.15.99/.config
+```
+
+需要的状态：
+
+```
+CONFIG_DEBUG_INFO=y
+# CONFIG_DEBUG_INFO_REDUCED is not set
+CONFIG_GDB_SCRIPTS=y
+# CONFIG_RANDOMIZE_BASE is not set
+```
+
+- `DEBUG_INFO=y`：完整调试信息；同时确认 `DEBUG_INFO_REDUCED` 未开启，否则调试信息会被裁剪。
+- `GDB_SCRIPTS=y`：提供 `lx-*` 等 GDB 辅助脚本（普通断点只依赖 `DEBUG_INFO`）。
+- `RANDOMIZE_BASE` 关闭或启动参数带 `nokaslr` 二者之一即可，否则内核运行地址与 `vmlinux` 符号地址对不上。
+
+不满足的话，按 [2. 获取并编译内核](#2-获取并编译内核) 重新配置、编译。
+
+#### 4.2.2 GDB 调试
 
 + 带 GDB 调试：
-  ```bash
-  qemu-system-x86_64 \
-    -m 512 -smp 2 -nographic -nic none \
-    -kernel ~/build/linux-5.15.99/arch/x86/boot/bzImage \
-    -initrd ~/vm/initramfs.cpio.gz \
-    -append "console=ttyS0 rdinit=/init nokaslr" \
-    -s -S
-  ```
-  + `-s`：在 TCP 1234 端口上监听 GDB 连接
-  + `-S`：启动后暂停 CPU，等待 GDB attach
+  + 终端 1：启动 QEMU，CPU 暂停，等待 GDB attach
+     ```bash
+     qemu-system-x86_64 \
+       -m 512 -smp 2 -nographic -nic none \
+       -kernel ~/build/linux-5.15.99/arch/x86/boot/bzImage \
+       -initrd ~/vm/initramfs.cpio.gz \
+       -append "console=ttyS0 rdinit=/init nokaslr" \
+       -s -S
+     ```
+     + `-s`：在 TCP 1234 端口上监听 GDB 连接
+     + `-S`：启动后暂停 CPU，等待 GDB attach
+
+     执行后屏幕上没有任何输出是正常的，QEMU 正停在第一条指令前等你。
+
+  + 终端 2：GDB attach
+     ```bash
+     gdb ~/build/linux-5.15.99/vmlinux
+     (gdb) target remote :1234
+     (gdb) break start_kernel
+     (gdb) continue
+     ```
+     GDB 加载 `vmlinux` 时留意开头的输出：
+
+     - `Reading symbols from vmlinux...` 说明带调试信息
+     - `(No debugging symbols found in vmlinux)` 说明 `DEBUG_INFO` 没生效，或者改完配置后没有重新编译
+
+     命中后会看到类似：
+
+     ```
+     Breakpoint 1, start_kernel () at init/main.c:936
+     936	{
+     ```
+
+     想停在其它位置，把 `break start_kernel` 换成如 `break kernel_init` 即可。
 
 ## 5. 理解搭建过程做了什么
 
@@ -410,3 +476,71 @@ mount("proc", "/proc", "proc", 0, NULL);
    > proc/sysfs/devtmpfs 是三个伪文件系统（pseudo filesystem）——没有磁盘后端，内容由内核动态生成。
 
 之所以用 "启动 initramfs" 来描述，而不是用 "解压 initramfs 镜像"，是因为内核还有另一条启动路径：如果 initramfs 里没有 `/init`，内核会走 prepare_namespace() 去挂载 `root=` 指定的真实根文件系统；在这条路径上，如果开了 `CONFIG_DEVTMPFS_MOUNT`，内核会自动把 devtmpfs 挂到 `/dev`。所以 "内核不会自动挂载" 是针对 initramfs 的 `/init` 启动路径说的。
+
+## 6. 其他补充
+
+### 6.1 GDB 辅助函数失效
+
+GDB 进入调试后，`$lx_current()` 等辅助函数不可用：
+```bash
+(gdb) target remote :1234
+Remote debugging using :1234
+0x000000000000fff0 in exception_stacks ()
+(gdb) break kernel_init
+Breakpoint 1 at 0xffffffff81cc7e60: file /home/zlj/Codes/lk/linux-5.15.99/init/main.c, line 1502.
+(gdb) c
+Continuing.
+
+Thread 1 hit Breakpoint 1, kernel_init (unused=0x0 <fixed_percpu_data>) at /home/zlj/Codes/lk/linux-5.15.99/init/main.c:1502
+1502    {
+(gdb) p $lx_current()
+$1 = void
+```
+> 注意：`$lx_current` 是 GDB 函数，调用必须带括号，即 `$lx_current()`（可加字段，如 `$lx_current().pid`）。
+> `$lx_current()` 由内核 GDB 脚本（`scripts/gdb/linux/tasks.py`）提供，返回当前 CPU 上正在运行的进程的 `struct task_struct`（内核进程描述符，本质是 `current` / `current_task` 这个 per-CPU 变量指向的结构体）。
+
+输出 `void` 的原因是脚本没有加载，GDB 启动时其实已经给出了警告：
+
+```text
+Reading symbols from /home/zlj/build/linux-5.15.99/vmlinux...
+warning: File "/home/zlj/Codes/lk/linux-5.15.99/scripts/gdb/vmlinux-gdb.py" auto-loading has been declined by your `auto-load safe-path' set to "$debugdir:$datadir/auto-load".
+To enable execution of this file add
+        add-auto-load-safe-path /home/zlj/Codes/lk/linux-5.15.99/scripts/gdb/vmlinux-gdb.py
+--Type <RET> for more, q to quit, c to continue without paging--c
+line to your configuration file "/home/zlj/.config/gdb/gdbinit".
+To completely disable this security protection add
+        set auto-load safe-path /
+line to your configuration file "/home/zlj/.config/gdb/gdbinit".
+For more information about this security protection see the
+"Auto-loading safe path" section in the GDB manual.  E.g., run from the shell:
+        info "(gdb)Auto-loading safe path"
+```
+
++ 方式 1：写入 `gdbinit`，持久生效
+
+  1. 创建配置目录并编辑（不需要 `sudo`）：
+     ```bash
+     mkdir -p ~/.config/gdb
+     vim ~/.config/gdb/gdbinit
+     ```
+  2. 写入：
+     ```text
+     add-auto-load-safe-path /home/zlj/Codes/lk/linux-5.15.99/scripts/gdb/vmlinux-gdb.py
+     ```
+  3. 重新运行 `gdb ~/build/linux-5.15.99/vmlinux`：启动时不再出现 `auto-loading has been declined` 警告；
+     `p $lx_current` 显示 `<internal function lx_current>` 就说明加载成功。
+     以后每次启动 GDB 都会自动加载，不用手动 `source`。
+
++ 方式 2：当前 GDB 会话手动 `source`，一次性生效
+
+  ```text
+  (gdb) source /home/zlj/build/linux-5.15.99/vmlinux-gdb.py
+  (gdb) p $lx_current
+  $1 = <internal function lx_current>
+  (gdb) p $lx_current().comm
+  $2 = "swapper/0"
+  ```
+  - 只对当前 GDB 会话有效，重新启动 GDB 后需要再次 `source`。
+  - 必须 `source` 构建目录下的 `~/build/linux-5.15.99/vmlinux-gdb.py`（指向源码脚本的软链接）：脚本按自身目录拼出 `scripts/gdb` 加入 `sys.path`，直接 `source` 源码目录的 `scripts/gdb/vmlinux-gdb.py` 会报 `ModuleNotFoundError: No module named 'linux'`。
+
+加载成功的验证：`p $lx_current` 从 `void` 变成 `<internal function lx_current>`；`$lx_current()` 取字段如 `p $lx_current().comm`；`help lx-ps` 能显示 `Dump Linux tasks.` 也可验证。
