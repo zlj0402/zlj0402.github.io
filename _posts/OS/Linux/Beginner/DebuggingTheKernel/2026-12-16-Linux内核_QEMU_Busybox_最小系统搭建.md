@@ -319,7 +319,7 @@ ls -lh "$IMG"
     -initrd ~/vm/initramfs.cpio.gz \
     -append "console=ttyS0 rdinit=/init nokaslr"
   ```
-  看到 / # 提示符就成功了。
+  看到 `/ #` 提示符就成功了。
 
 ### 4.2 启动 QEMU + GDB 调试
 
@@ -544,3 +544,255 @@ For more information about this security protection see the
   - 必须 `source` 构建目录下的 `~/build/linux-5.15.99/vmlinux-gdb.py`（指向源码脚本的软链接）：脚本按自身目录拼出 `scripts/gdb` 加入 `sys.path`，直接 `source` 源码目录的 `scripts/gdb/vmlinux-gdb.py` 会报 `ModuleNotFoundError: No module named 'linux'`。
 
 加载成功的验证：`p $lx_current` 从 `void` 变成 `<internal function lx_current>`；`$lx_current()` 取字段如 `p $lx_current().comm`；`help lx-ps` 能显示 `Dump Linux tasks.` 也可验证。
+
+### 6.2 GDB 调试命令与辅助函数速查
+
+#### 6.2.1 GDB 调试命令 / 函数
+
+##### 6.2.1.1 连接
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `target remote :1234` | 连接 QEMU 的 gdbstub | QEMU 需带 `-s -S` 启动；连上后一般显示 `0x...fff0 in ?? ()` |
+
+##### 6.2.1.2 断点
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `break` / `b` | 下断点 | `break start_kernel`、`b do_one_initcall` |
+| `hbreak` | 硬件断点 | `hbreak start_kernel`；软件断点不命中时改用 |
+| `tbreak <function>` | 一次性断点 | 命中一次后自动删除 |
+| `info breakpoints` | 查看断点列表 | 配合 `delete` 使用 |
+| `delete 1` | 删除 1 号断点 | `delete <kernel_execve 的断点号>` |
+
+##### 6.2.1.3 执行
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `continue` / `c` | 继续运行 | 到下一个断点或正常启动 |
+| `next` / `n` | 单步，不进函数 | 在 `ret = fn();` 这行按 `n` 会整段执行 `fn()` |
+| `step` / `s` | 单步，进入函数 | 想进入 `fn()` 内部用 `s` |
+| `finish` | 跑到当前函数返回 | 并显示返回值 |
+| `until` | 跑完当前循环 | `until`；或 `until 1306` 跑到指定行 |
+| `Ctrl-C` | 让运行中的 guest 停下来 | 停在哪取决于当时哪个 CPU 在跑 |
+
+##### 6.2.1.4 调用栈
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `bt` / `backtrace` | 打印调用栈 | `bt` 全部帧 |
+| `bt 5` | 只打印最内层 5 个帧 | `bt -5` 打印最外层 5 个帧；#0 当前函数，#1 调用者 |
+| `frame 1` | 切换到 1 号栈帧 | 查看调用者上下文 |
+
+##### 6.2.1.5 源码
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `list` | 看当前源码 | `(gdb) list` |
+| `layout src` | 打开 TUI 源码窗口 | 退出用 `Ctrl-X` 再 `A` 或 `tui disable`；花屏按 `Ctrl-L` |
+| `layout asm` / `regs` / `split` / `next` / `prev` | 切换 TUI 布局 | `layout asm`、`layout regs`、`layout split` 等 |
+
+##### 6.2.1.6 寄存器
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `info registers rip` | 查看寄存器 | `info registers rip`（RIP）或任意寄存器名 |
+
+##### 6.2.1.7 符号
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `info symbol fn` | 解析 `fn` 这个函数指针的值 | `info symbol fn` |
+| `info symbol $pc` | 查看当前 PC 落在哪个符号 + 偏移 | 偏移为 0 时 GDB 省略 `+ 0` |
+
+##### 6.2.1.8 反汇编
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `disassemble fn` | 反汇编函数 | `disassemble fn` |
+| `x/10i fn` / `x/10i $pc` / `x/i $pc` | 看指令 | `x/10i fn`、`x/10i $pc`、`x/i $pc` |
+
+##### 6.2.1.9 变量
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `print <变量>` / `p` | 打印变量 | `p init_filename`；优化后可能显示 `<optimized out>` |
+| `ptype <变量>` | 查看类型定义 | `ptype <变量>` |
+| `info args` | 查看当前函数参数 | 局部变量被优化时可替代 `p 变量` |
+
+##### 6.2.1.10 内存
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `x/[数量][格式][单位] 地址` | 查看内存 | 格式：`s` 字符串、`i` 指令、`x` 十六进制、`d` 十进制、`c` 字符、`a` 地址；单位：`b` 字节、`h` 2 字节、`w` 4 字节、`g` 8 字节 |
+| `x/s $rdi` | 把 RDI 当 char* 打印字符串 | 函数入口处看第 1 个参数，如 `"/init"`、`"/sbin/modprobe"` |
+| `x/16xb $rsp` / `x/4gx $rsp` | 看栈顶内存 | 16 个字节 / 4 个 8 字节，十六进制 |
+| `x/wd &var` | 按 4 字节有符号十进制显示 | `x/wd &var` |
+| `p (char *)$rdi` | 把寄存器值当 `char *` 打印 | 与 `x/s $rdi` 等价看字符串 |
+
+##### 6.2.1.11 交互
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| 直接回车 | 重复上一条命令 | `(gdb) ` 下空回车 |
+| `set pagination off` | 关闭分页 | 防止 `lx-ps` / `lx-dmesg` 输出出现分页提示 |
+
+##### 6.2.1.12 日志
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `set logging file <file>` / `set logging enabled on` / `set logging enabled off` | 把 GDB 输出存文件 | `set logging file /tmp/gdb-dmesg.log`；`set logging enabled on`；执行命令；`set logging enabled off` |
+
+##### 6.2.1.13 帮助
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `help lx-ps` | 查看辅助命令帮助 | 正常输出 `Dump Linux tasks.` |
+
+##### 6.2.1.14 退出
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `quit` | 退出 GDB | QEMU 侧按 `Ctrl-A` 再按 `X` |
+
+##### 6.2.1.15 缩写
+
+| 命令 | 作用 | 用法 / 示例 |
+|---|---|---|
+| `p` / `bt` / `b` / `c` / `n` / `s` | 常用缩写 | 分别等于 `print` / `backtrace` / `break` / `continue` / `next` / `step` |
+
+#### 6.2.2 内核 GDB 辅助命令与函数
+
+| 名称 | 类型 | 作用 | 用法 / 示例 |
+|---|---|---|---|
+| `lx-ps` | 辅助命令 | 列出 guest 中所有任务（遍历内核 `init_task` / tasks 链表） | `lx-ps`；输出 `TASK / PID / COMM` 三列 |
+| `lx-dmesg` | 辅助命令 | 通过调试器直接读内核 `log_buf`，打印内核日志；不需要 guest 执行指令 | `lx-dmesg` |
+| `lx-lsmod` | 辅助命令 | 列出已加载模块 | `lx-lsmod` |
+| `lx-symbols` | 辅助命令 | 加载内核/模块符号 | `lx-symbols` |
+| `$lx_current()` | 辅助函数 | 返回当前选中 CPU 上正在运行任务的 `task_struct` | `p $lx_current().pid` / `.comm` / `.mm` |
+| `$lx_task_by_pid(pid)` | 辅助函数 | 按 PID 返回 `task_struct` | `p $lx_task_by_pid(1).pid` / `.comm` / `.mm` |
+
+#### 6.2.3 x 命令与 x/s $rdi
+
+`x` 是 GDB 的查看内存命令，完整格式：
+
+```text
+x/[数量][格式][单位] 地址
+```
+
+- 格式：`s` 字符串、`i` 指令、`x` 十六进制、`d` 十进制、`c` 字符、`a` 地址
+- 单位：`b` 字节、`h` 2 字节、`w` 4 字节、`g` 8 字节
+
+常见写法：
+
+| 写法 | 含义 |
+|---|---|
+| `x/s $rdi` | 按字符串显示（读到 `\0` 为止） |
+| `x/10i $pc` | 从当前指令开始反汇编 10 条 |
+| `x/16xb $rsp` | 从栈顶开始看 16 个字节，十六进制 |
+| `x/4gx $rsp` | 看 4 个 8 字节，十六进制 |
+| `x/wd &var` | 按 4 字节有符号十进制显示 |
+
+为什么 `x/s $rdi` 能看文件名字符串：
+
+```text
+x        examine memory：查看内存
+/s       以字符串（string）格式显示，读到 \0 为止
+$rdi     x86_64 的寄存器 RDI
+```
+
+合起来就是：把 RDI 寄存器里的值当作地址，读那块内存，并按 C 字符串打印。例如：
+
+```text
+(gdb) x/s $rdi
+0xffffffff82c5bb00 <modprobe_path>: "/sbin/modprobe"
+```
+
+在 `run_init_process` 断点处：
+
+```text
+(gdb) x/s $rdi
+0xffffffff825633e4: "/init"
+```
+
+x86_64 System V 调用约定中前几个参数放在寄存器：`RDI`、`RSI`、`RDX`、`RCX`、`R8`、`R9`；内核系统调用略有不同，第 4 个参数用 `r10` 而不是 `rcx`。`kernel_execve(const char *kernel_filename, ...)`、`run_init_process(const char *init_filename)` 的第一个参数都是文件名，所以函数入口断住时 `$rdi` 指向文件名字符串。
+
+`x/s $rdi` 和 `p init_filename` 的区别：
+
+- `p init_filename` 按变量名求值，依赖调试信息，优化后可能显示 `<optimized out>`；
+- `x/s $rdi` 直接读寄存器指向的内存，不依赖局部变量是否被优化掉，在函数入口处更可靠。
+
+如果 `$rdi` 已被函数体改写，可以试：
+
+```text
+(gdb) info args
+(gdb) p init_filename
+(gdb) p (char *)$rdi
+```
+
+`x/s $rdi` 和 `p (char *)$rdi` 都能看字符串，前者是“查看内存”，后者是“把寄存器当 `char *` 打印”。
+
+#### 6.2.4 lx-ps 输出与相关命令的区别
+
+`lx-ps` 是宿主机 GDB 里的 Python 命令，不是 guest 里的 `ps`，guest 里也没有这个命令。它通过 QEMU 的 gdbstub 读 guest 内核内存里的 `init_task` / `tasks` 链表，打印所有任务：
+
+```text
+GDB（宿主机）
+  → 通过 QEMU 的 gdbstub（remote :1234）
+    → 读 guest 内核内存里的 init_task / tasks 链表
+      → 打印 task_struct 的地址、PID、comm
+```
+
+特点：
+
+- 不需要 guest 里运行 shell，即使停在 `start_kernel`、initramfs 还没起来也能用；
+- 前提是 guest 被 GDB 停住（断点或 `Ctrl-C`），GDB 不能一边让 target 全速运行一边读它的内存；
+- 会列出内核线程（`kthreadd`、`kworker/*`、`rcu_*`、`ksoftirqd/0` 等），用户态 `ps` 通常不显示这些；
+- 读的是 guest 的内核数据，不是宿主机的进程列表。
+
+输出三列：
+
+| 列 | 含义 |
+|---|---|
+| `TASK` | `struct task_struct` 的内核虚拟地址 |
+| `PID` | 进程/线程 ID |
+| `COMM` | 任务名，即 `task_struct->comm`（16 字节，最多 15 个字符） |
+
+相关命令 / 函数的区别：
+
+| 命令/函数 | 作用 |
+|---|---|
+| `lx-ps` | 列出当前所有任务（类似 `ps -e`） |
+| `$lx_current()` | 返回当前选中 CPU 上正在运行的那个任务（类似 `current` / `current_task`） |
+| `$lx_task_by_pid(1)` | 返回 PID 1 的 `task_struct` |
+| `lx-dmesg` | 读内核日志缓冲区 `log_buf` |
+| `lx-lsmod` | 列出已加载模块 |
+| `lx-symbols` | 加载内核/模块符号 |
+
+注意：`Ctrl-C` 停在哪个任务取决于当时哪个 CPU 在跑，可能是定时器或 idle，所以确认 PID 1 时直接用 `$lx_task_by_pid(1)`，不要用 `$lx_current()`。
+
+例如在 `run_init_process("/init")` 断点处，`p $lx_current().pid` 是 1，但 `.comm` 仍是 `swapper/0`、`.mm` 是 `0x0`；继续进入 shell 后 `p $lx_task_by_pid(1).comm` 变成 `sh`、`.mm` 非空。
+
+`lx-ps` 输出较多时会分页：
+
+```text
+--Type <RET> for more, q to quit, c to continue without paging--
+```
+
+按 `c` 继续、`q` 退出，或者提前关闭分页：
+
+```text
+(gdb) set pagination off
+```
+
+### 6.3 QEMU 退出方式
+
+三种退出方式对比：
+
+| 方式 | 谁执行 | 结果 |
+|---|---|---|
+| guest 里 `exit` / `Ctrl-D` | guest 的 init 脚本 | 打印消息 → poweroff → QEMU 正常退出 |
+| `Ctrl-a x` | QEMU 自己 | 立即退出，guest 无感知，没有消息 |
+| 宿主机 `kill` / `pkill` | 宿主机 | 立即终止，guest 无感知，shell 打印 `Terminated` |
+
+本页的 `/init` 脚本在 shell 退出后会 `poweroff -f`，所以在 guest 里 `exit` 走的是第一种“优雅关机”路径。GDB 里 `quit` 之后，QEMU 那边按 `Ctrl+A` 再按 `X`（即 `Ctrl-a x`）。
